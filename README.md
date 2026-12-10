@@ -1,4 +1,4 @@
-# Factory Crisis — alpha 0.2.0
+# Factory Crisis — alpha 0.2.1
 Mod Satisfactory en développement. Configuration : difficulté hard, événement toutes les 15 minutes de jeu, usure activée, aucune destruction permanente, supervision Web, logique serveur autoritaire.
 
 ## Contenu
@@ -10,7 +10,7 @@ Mod Satisfactory en développement. Configuration : difficulté hard, événemen
 
 ## Compiler le mod
 1. Installer le Starter Project et Unreal Engine CSS correspondant exactement à votre version du jeu/SML : https://docs.ficsit.app/satisfactory-modding/latest/Development/BeginnersGuide/index.html
-2. Copier Mods/FactoryCrisis dans le dossier Mods du Starter Project. Adapter GameVersion et SemVersion SML dans Alpakit à la version réellement installée.
+2. Copier Mods/FactoryCrisis dans le dossier Mods du Starter Project. Cible actuelle : SML v3.12.1, jeu CL520140, Unreal CSS >=5.6.1-css-87. Vérifier la version réellement installée avant compilation.
 3. Générer les fichiers de projet, compiler le module puis utiliser Alpakit Development. Pour distribuer, utiliser Alpakit Release (Windows, Windows Server, Linux Server selon besoins).
 4. Tester sur une copie de sauvegarde. Les effets réels s'activent uniquement en ajoutant -FactoryCrisisExperimentalEffects à la ligne de commande du jeu/serveur. Une pause sauvegardée pendant un crash peut nécessiter une remise en marche manuelle. Ne pas activer sur une sauvegarde importante avant validation. Les méthodes de pause sont vérifiées à l'exécution ; si absentes, aucun effet n'est appliqué.
 
@@ -35,3 +35,12 @@ Aucune compilation Unreal ni exécution en jeu n'est attestée par cette alpha.
 - Les graphiques ne représentent pas encore les unités produites/min ni les MW ; pas de données inventées.
 
 Installation des sources dans le Starter Project sous Windows : `powershell -ExecutionPolicy Bypass -File tools/install-source.ps1 -StarterProject F:\SML` (adapter le chemin). Aucun moteur n'est téléchargé automatiquement.
+
+## Distribution officielle Satisfactory Mod Manager
+Le ZIP de sources GitHub n'est PAS un mod installable. Le paquet natif doit être produit par Alpakit Release à partir du Starter Project v3.12.1, avec les cibles Windows, Windows Server, Linux Server. Tester chaque cible avant de déclarer sa compatibilité. Le module est serveur/hôte uniquement (RequiredOnRemote=false), choix à valider en multijoueur.
+- Starter Project : https://github.com/satisfactorymodding/SatisfactoryModLoader/tree/v3.12.1
+- Guide de compilation : https://docs.ficsit.app/satisfactory-modding/latest/Development/BeginnersGuide/ReleaseMod.html
+- Publication : https://docs.ficsit.app/satisfactory-modding/latest/UploadToSMR.html
+- Compte ficsit.app : créer une fiche avec la référence FactoryCrisis, puis envoyer le ZIP multi-cible d'Alpakit via New Version. Déclarer le recours à l'IA et le dashboard local (programme séparé, pas de connexion externe par défaut). Ne pas déclarer Works avant test réel.
+- Vérification structurelle locale : python tools/check-release.py chemin/FactoryCrisis.zip
+Le dashboard Python reste séparé du mod SML. Aucun binaire n'a encore été compilé, aucun paquet n'a été soumis à SMR.
