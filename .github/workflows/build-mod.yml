@@ -1,11 +1,23 @@
 name: Build Factory Crisis (SML)
 on:
+  push:
+    paths:
+      - '.github/workflows/build-mod.yml'
+      - 'tools/setup-css.sh'
   workflow_dispatch:
     inputs:
       engine_tag:
         description: 'Unreal CSS release tag (matching SML 3.12.1)'
         required: true
         default: '5.6.1-css-87'
+      runner_label:
+        description: 'GitHub-hosted larger Linux x64 runner name (Team/Enterprise)'
+        required: true
+        default: 'ubuntu-24.04-16core'
+      accept_sdk_licenses_and_runner_cost:
+        description: 'I accept applicable SDK licenses and possible larger-runner charges'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -19,28 +31,169 @@ jobs:
       - name: Check metadata and engine access prerequisites
         env:
           ENGINE_TOKEN: ${{ secrets.CSS_ENGINE_TOKEN }}
-          ENGINE_ROOT: ${{ vars.CSS_ENGINE_ROOT }}
+          WWISE_EMAIL: ${{ secrets.WWISE_EMAIL }}
+          WWISE_PASSWORD: ${{ secrets.WWISE_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+          ENGINE_TAG: ${{ inputs.engine_tag }}
+          APPROVED: ${{ inputs.accept_sdk_licenses_and_runner_cost }}
         run: |
           python -m json.tool Mods/FactoryCrisis/FactoryCrisis.uplugin
           python -m unittest discover -s dashboard -p 'test_*.py'
-          if [ -z "$ENGINE_TOKEN" ] && [ -z "$ENGINE_ROOT" ]; then
-            echo "::error::Configure CSS_ENGINE_TOKEN or CSS_ENGINE_ROOT before building."
+          bash -n tools/setup-css.sh
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "Push: free source checks only. Native build must be launched manually."
+            exit 0
+          fi
+          if [ "$APPROVED" != "true" ]; then
+            echo "::error::Accept the SDK licenses and possible runner charges before launching."
             exit 1
           fi
+          if [ -z "$ENGINE_TOKEN" ] || [ -z "$WWISE_EMAIL" ] || [ -z "$WWISE_PASSWORD" ]; then
+            echo "::error::Set CSS_ENGINE_TOKEN, WWISE_EMAIL, WWISE_PASSWORD in Actions secrets."
+            exit 1
+          fi
+          GH_TOKEN="$ENGINE_TOKEN" gh release view "$ENGINE_TAG" -R satisfactorymodding/UnrealEngine --json assets --jq '.assets[].name' | grep -F 'UnrealEngine-CSS-Editor-Linux.tar.zst.'
   build:
     needs: preflight
-    runs-on: [self-hosted, linux, x64, factory-crisis]
-    timeout-minutes: 180
+    if: github.event_name == 'workflow_dispatch' && inputs.accept_sdk_licenses_and_runner_cost
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 360
     env:
       ENGINE_TAG: ${{ inputs.engine_tag }}
-      CSS_ENGINE_ROOT: ${{ vars.CSS_ENGINE_ROOT }}
       WWISE_EMAIL: ${{ secrets.WWISE_EMAIL }}
       WWISE_PASSWORD: ${{ secrets.WWISE_PASSWORD }}
-      UE_WINE_MSVC: ${{ vars.UE_WINE_MSVC }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify hosted runner capacity
+        run: |
+          free -h
+          df -h
+          available=$(df -BG /tmp --output=avail | tail -1 | tr -dc '0-9')
+          if [ "$available" -lt 150 ]; then
+            echo "::error::At least 150 GB free space recommended for this toolchain."
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y wget build-essential zstd dos2unix git gh
+      - name: Setup Wine
+        run: |
+            if ! command -v wine >/dev/null 2>&1; then
+              ## When we switch back to the upstream build, check if the runner image has been updated to Ubuntu 26.04, which supports WoW64
+              # sudo dpkg --add-architecture i386
+              # sudo mkdir -pm755 /etc/apt/keyrings
+              # wget -O - https://dl.winehq.org/wine-builds/winehq.key | sudo gpg --dearmor -o /etc/apt/keyrings/winehq-archive.key -
+              # sudo wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/noble/winehq-noble.sources
+              # sudo apt update && sudo apt install -y --no-install-recommends winehq-devel
+
+              ## Building from source with the oleaut32 typelib patch to properly compile with the VS typelib for opening blueprint nodes in VS
+              ## until https://gitlab.winehq.org/wine/wine/-/merge_requests/9640 is merged
+              sudo apt update
+              sudo apt install -y gcc-multilib gcc-mingw-w64 libasound2-dev bluez libpulse-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libgnutls28-dev libgl-dev libunwind-dev libx11-dev libxcomposite-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libxext-dev libwayland-bin libwayland-dev libegl-dev libxkbcommon-dev libxkbregistry-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libosmesa6-dev libsdl2-dev libudev-dev libvulkan-dev flex bison
+
+              export WINE_VERSION="11.0"
+
+              wget -O $RUNNER_TEMP/wine_typelib.patch https://gitlab.winehq.org/wine/wine/-/merge_requests/9640.patch
+
+              export PATCH_HASH="$(sha256sum $RUNNER_TEMP/wine_typelib.patch | awk '{print $1}')"
+
+              export WINE_BUILD_ID="$WINE_VERSION-$PATCH_HASH"
+
+              if [ ! -d $RUNNER_TOOL_CACHE/wine-source-$WINE_BUILD_ID ]; then
+                  git clone -b wine-$WINE_VERSION https://gitlab.winehq.org/wine/wine.git $RUNNER_TOOL_CACHE/wine-source-$WINE_BUILD_ID
+
+                  cd $RUNNER_TOOL_CACHE/wine-source-$WINE_BUILD_ID
+
+                  git config user.email "ci@example.com"
+                  git config user.name "CI"
+                  git am $RUNNER_TEMP/wine_typelib.patch
+
+                  mkdir build && cd build
+
+                  ../configure --enable-archs=x86_64,i386 --without-tests
+                  make -j$(nproc)
+              fi
+
+              cd $RUNNER_TOOL_CACHE/wine-source-$WINE_BUILD_ID/build
+              sudo make install
+            fi
+
+            if [[ -z "${WINEPREFIX}" ]]; then
+              export WINEPREFIX="$RUNNER_TEMP/.wine"
+              mkdir -p $WINEPREFIX
+              WINEDLLOVERRIDES="mscoree,mshtml=" wineboot -u
+              wineserver -w
+              echo "WINEPREFIX=$WINEPREFIX" >> $GITHUB_ENV
+            fi
+
+            if [[ -z "${WINEDEBUG}" ]]; then
+              echo "WINEDEBUG=-all" >> $GITHUB_ENV
+            fi
+
+      - name: Setup MSVC
+        run: |
+            git clone -b ue-patches https://github.com/mircearoata/msvc-wine.git $RUNNER_TEMP/msvc-wine
+
+            export MSVC_DOWNLOAD_ARGS='
+                --accept-license
+                --channel release.ltsc.17.8
+                --msvc-version 17.8
+                --sdk-version 10.0.22621
+                Microsoft.Net.4.8.SDK
+                Microsoft.VisualStudio.MinShell
+            '
+
+            # Avoid redownloading and reextracting files to reduce amount of rebuilds
+            CACHE_HASH=$($RUNNER_TEMP/msvc-wine/vsdownload.py --print-selection $MSVC_DOWNLOAD_ARGS | sha256sum | awk '{print $1}')
+            MSVC_DIR="$RUNNER_TOOL_CACHE/msvc/17.8-$CACHE_HASH"
+
+            if [ ! -f $MSVC_DIR.complete ]; then
+              sudo apt install -y msitools perl
+
+              $RUNNER_TEMP/msvc-wine/vsdownload.py \
+                  --dest $MSVC_DIR \
+                  --cache $RUNNER_TOOL_CACHE/msvc-download \
+                  $MSVC_DOWNLOAD_ARGS
+
+              if [ ! -f $RUNNER_TOOL_CACHE/msvc-download/X64.Debuggers.And.Tools-x64_en-us.msi ]; then
+                  wget -P $RUNNER_TOOL_CACHE/msvc-download https://github.com/kbandla/installers/releases/latest/download/X64.Debuggers.And.Tools-x64_en-us.msi
+              fi
+
+              msiextract -C $MSVC_DIR $RUNNER_TOOL_CACHE/msvc-download/X64.Debuggers.And.Tools-x64_en-us.msi > /dev/null
+
+              $RUNNER_TEMP/msvc-wine/install.sh $MSVC_DIR
+
+              cat > $MSVC_DIR/bin/x64/pdbcopy << 'EOF'
+            #!/usr/bin/env bash
+            #
+            # Copyright (c) 2025 Mircea Roata
+            #
+            # Permission to use, copy, modify, and/or distribute this software for any
+            # purpose with or without fee is hereby granted, provided that the above
+            # copyright notice and this permission notice appear in all copies.
+            #
+            # THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+            # WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+            # MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+            # ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+            # WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+            # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+            # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+            . "$(dirname "$0")"/msvcenv.sh
+
+            SDKDEBUGBINDIR="$SDKBASE/Debuggers/x64"
+            "$(dirname "$0")"/wine-msvc.sh "$SDKDEBUGBINDIR/pdbcopy.exe" "$@"
+            EOF
+
+              ln -sf ./pdbcopy $MSVC_DIR/bin/x64/pdbcopy.exe
+              chmod +x $MSVC_DIR/bin/x64/pdbcopy*
+
+              touch $MSVC_DIR.complete
+            fi
+
+            echo "UE_WINE_MSVC=`realpath $MSVC_DIR`" >> $GITHUB_ENV
       - name: Prepare Starter Project
         run: |
           set -euo pipefail
@@ -82,6 +235,7 @@ jobs:
           name: FactoryCrisis-Alpakit
           path: dist/*.zip
           if-no-files-found: error
+          retention-days: 7
       - name: Cleanup temporary project
         if: always()
         run: |
