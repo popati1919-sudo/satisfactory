@@ -1,12 +1,12 @@
-# Factory Crisis — alpha 0.1.0
+# Factory Crisis — alpha 0.2.0
 Mod Satisfactory en développement. Configuration : difficulté hard, événement toutes les 15 minutes de jeu, usure activée, aucune destruction permanente, supervision Web, logique serveur autoritaire.
 
 ## Contenu
 - Module natif Unreal : détection des fabricants, usure, sélection aléatoire pondérée de pannes/surchauffes/incidents électriques, récupération après durée limitée, export JSON toutes les 5 secondes.
 - Dashboard local authentifié : machines, usure, événement actif, historique récent, état de connexion.
 - Les effets réels sur les machines sont expérimentaux et désactivés par défaut (voir ci-dessous). Sans effets, les incidents sont simulés sur les machines détectées. Les trois types d'incident utilisent pour le moment le même effet de pause. Aucune destruction, aucun changement de stock.
-- Exécution uniquement sur l'hôte/serveur, pas de duplication côté client. La compatibilité multijoueur reste à tester. Pas de sauvegarde d'usure entre sessions dans cette alpha.
-- Pas encore de production/min, puissance, interface en jeu, réparations manuelles, convoyeurs, météorites ou bonus réels.
+- Exécution uniquement sur l'hôte/serveur, pas de duplication côté client. La compatibilité multijoueur reste à tester. Usure persistante par profil explicitement nommé (une partie par profil ; identifiants d'acteurs à valider en jeu).
+- Pas encore de production/min, puissance, interface en jeu, réparations en jeu avec coût, convoyeurs, météorites ou bonus réels.
 
 ## Compiler le mod
 1. Installer le Starter Project et Unreal Engine CSS correspondant exactement à votre version du jeu/SML : https://docs.ficsit.app/satisfactory-modding/latest/Development/BeginnersGuide/index.html
@@ -24,3 +24,14 @@ Pour essayer l'interface sans jeu : python dashboard/server.py --demo
 Les données de démonstration sont explicitement étiquetées. 
 Tests : python -m unittest discover -s dashboard -p "test_*.py"
 Aucune compilation Unreal ni exécution en jeu n'est attestée par cette alpha.
+
+## Nouveautés 0.2
+- Carte des machines (coordonnées réelles exportées, sans carte du monde) et courbes locales d'usure/incidents.
+- Pour activer les commandes locales et la persistance, ajouter au lancement du jeu ou du serveur :
+  `-FactoryCrisisWebControls -FactoryCrisisProfile=MaPartie`
+  Choisir un profil différent pour chaque sauvegarde ; lettres ASCII, chiffres, tiret et underscore uniquement. Le stockage est externe à la sauvegarde ; restaurer une ancienne sauvegarde ne restaure pas l'usure correspondante. L'identité des acteurs doit être validée en jeu.
+- Réparer remet l'usure à zéro et termine l'incident, sans coût. Pause et reprise nécessitent également le drapeau expérimental des effets réels. Pause limitée à 120 secondes ; reprise uniquement pour une pause attribuée au mod.
+- Déclencher un incident relance le délai de 15 min. Les commandes ne sont pas actives en démonstration. Le serveur Python transmet une requête à la fois, avec expiration et identifiant de session. La confirmation réelle provient du jeu. Garder le dossier Saved accessible uniquement à l'utilisateur du serveur.
+- Les graphiques ne représentent pas encore les unités produites/min ni les MW ; pas de données inventées.
+
+Installation des sources dans le Starter Project sous Windows : `powershell -ExecutionPolicy Bypass -File tools/install-source.ps1 -StarterProject F:\SML` (adapter le chemin). Aucun moteur n'est téléchargé automatiquement.

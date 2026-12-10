@@ -10,6 +10,8 @@
 #include "Misc/FileHelper.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/Guid.h"
+#include "Misc/DateTime.h"
 #include "HAL/FileManager.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
@@ -21,6 +23,7 @@ constexpr double Interval = 900.0;
 constexpr int MaxTargets = 12;
 struct FMachine {
     double Wear = 0;
+    bool bInitialized = false;
     double End = 0;
     bool bPausedByUs = false;
     FString Incident;
@@ -61,6 +64,9 @@ struct FState {
     double Next = 0, LastScan = 0;
     TMap<TWeakObjectPtr<AActor>, FMachine> Machines;
     TArray<FString> History;
+    FString Session = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+    FString LastCommand, LastResult;
+    TSharedPtr<FJsonObject> Saved;
 };
 }
 class FFactoryCrisisModule final : public IModuleInterface {
@@ -68,6 +74,23 @@ class FFactoryCrisisModule final : public IModuleInterface {
     TMap<TWeakObjectPtr<UWorld>, FState> Worlds;
     FString Path;
     bool bEffects = false;
+    FString Profile;
+    FString WearPath;
+    bool bControls = false;
+    static bool ReadJson(const FString& File,TSharedPtr<FJsonObject>& Out) {
+        FString Raw; if(!FFileHelper::LoadFileToString(Raw,*File)) return false;
+        return FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Raw),Out) && Out.IsValid();
+    }
+    static void WriteJson(const FString& File,const TSharedRef<FJsonObject>& Root) {
+        FString Raw; auto Writer=TJsonWriterFactory<>::Create(&Raw);
+        if(FJsonSerializer::Serialize(Root,Writer) && FFileHelper::SaveStringToFile(Raw,*(File+TEXT(".tmp")),FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) IFileManager::Get().Move(*File,*(File+TEXT(".tmp")),true);
+    }
+    void SaveWear(FState& S) {
+        if(WearPath.IsEmpty()) return;
+        auto Root=MakeShared<FJsonObject>();
+        for(auto& Pair:S.Machines) if(AActor* A=Pair.Key.Get()) Root->SetNumberField(A->GetPathName(),Pair.Value.Wear);
+        WriteJson(WearPath,Root);
+    }
     void Restore(AActor* A, FMachine& M) {
         if (M.bPausedByUs && IsValid(A) && !SetPaused(A,false)) {
             UE_LOG(LogFactoryCrisis, Warning, TEXT("Could not restore %s; inspect manually"), *A->GetName());
@@ -103,9 +126,49 @@ class FFactoryCrisisModule final : public IModuleInterface {
         }
         UE_LOG(LogFactoryCrisis, Log, TEXT("%s : %d machines ciblées"),*Type,Count);
     }
+    void Commands(FState& S,double Now) {
+        if(!bControls) return;
+        const FString File=FPaths::Combine(FPaths::GetPath(Path),TEXT("command.json"));
+        TSharedPtr<FJsonObject> J;
+        if(!ReadJson(File,J)) return;
+        if(!IFileManager::Get().Delete(*File,false,true)) return;
+        FString Id,Session,Action,Target; double Expires=0;
+        if(!J->TryGetStringField(TEXT("id"),Id) || !J->TryGetStringField(TEXT("session"),Session) ||
+           !J->TryGetStringField(TEXT("action"),Action) || !J->TryGetNumberField(TEXT("expires"),Expires)) return;
+        if(Session!=S.Session || Id==S.LastCommand || Expires<FDateTime::UtcNow().ToUnixTimestamp() || Expires>FDateTime::UtcNow().ToUnixTimestamp()+60) return;
+        S.LastCommand=Id; S.LastResult=TEXT("Commande refusée");
+        if(Action==TEXT("event")) {
+            Event(S,Now); S.Next=Now+Interval; S.LastResult=TEXT("Événement demandé"); return;
+        }
+        J->TryGetStringField(TEXT("target"),Target);
+        for(auto& Pair:S.Machines) {
+            AActor* A=Pair.Key.Get(); if(!A || A->GetPathName()!=Target) continue;
+            FMachine& M=Pair.Value;
+            if(Action==TEXT("repair")) {
+                Restore(A,M);
+                if(M.bPausedByUs) { S.LastResult=TEXT("Restauration impossible"); return; }
+                M.Wear=0; S.LastResult=TEXT("Maintenance effectuée");
+            } else if(Action==TEXT("pause") && bEffects && M.End<=0) {
+                bool P=false;
+                if(ReadPaused(A,P) && !P && SetPaused(A,true)) {
+                    M.bPausedByUs=true; M.End=Now+120; M.Incident=TEXT("Pause manuelle"); S.LastResult=TEXT("Pause 120 secondes");
+                }
+            } else if(Action==TEXT("resume") && M.bPausedByUs) {
+                Restore(A,M); S.LastResult=M.bPausedByUs?TEXT("Restauration impossible"):TEXT("Reprise effectuée");
+            }
+            S.History.Insert(S.LastResult+TEXT(" — ")+A->GetName(),0);
+            if(S.History.Num()>50) S.History.SetNum(50);
+            return;
+        }
+    }
     void Export(FState& S,double Now) {
         auto Root=MakeShared<FJsonObject>();
         Root->SetStringField(TEXT("mode"),TEXT("live"));
+        Root->SetStringField(TEXT("session"),S.Session);
+        Root->SetBoolField(TEXT("controls"),bControls);
+        Root->SetStringField(TEXT("profile"),Profile);
+        Root->SetStringField(TEXT("last_command"),S.LastCommand);
+        Root->SetStringField(TEXT("last_result"),S.LastResult);
         Root->SetStringField(TEXT("difficulty"),TEXT("hard"));
         Root->SetBoolField(TEXT("experimental_effects"),bEffects);
         Root->SetNumberField(TEXT("next_event_seconds"),FMath::Max(0.0,S.Next-Now));
@@ -116,6 +179,10 @@ class FFactoryCrisisModule final : public IModuleInterface {
             const FMachine& M=Pair.Value;
             auto J=MakeShared<FJsonObject>();
             J->SetStringField(TEXT("id"),A->GetName());
+            J->SetStringField(TEXT("key"),A->GetPathName());
+            const FVector Location=A->GetActorLocation()/100.0;
+            J->SetNumberField(TEXT("x"),Location.X); J->SetNumberField(TEXT("y"),Location.Y); J->SetNumberField(TEXT("z"),Location.Z);
+            bool Paused=false; if(ReadPaused(A,Paused)) J->SetBoolField(TEXT("paused"),Paused);
             J->SetStringField(TEXT("type"),A->GetClass()->GetName());
             J->SetNumberField(TEXT("wear"),M.Wear);
             J->SetStringField(TEXT("incident"),M.Incident);
@@ -141,20 +208,26 @@ class FFactoryCrisisModule final : public IModuleInterface {
             if(!W || W->WorldType!=EWorldType::Game || !W->HasBegunPlay() || W->GetNetMode()==NM_Client || !W->GetAuthGameMode()) continue;
             FState& S=Worlds.FindOrAdd(TWeakObjectPtr<UWorld>(W));
             double Now=W->GetTimeSeconds();
-            if(S.Next==0) { S.Next=Now+Interval; S.LastScan=Now-5; }
+            if(S.Next==0) { S.Next=Now+Interval; S.LastScan=Now-5; if(!WearPath.IsEmpty()) ReadJson(WearPath,S.Saved); }
             if(Now-S.LastScan<5) continue;
             const double Elapsed=FMath::Clamp(Now-S.LastScan,0.0,10.0); S.LastScan=Now;
             for(TActorIterator<AActor> I(W);I;++I) {
                 AActor* A=*I; if(!IsValid(A)||!IsManufacturer(A)) continue;
                 FMachine& M=S.Machines.FindOrAdd(TWeakObjectPtr<AActor>(A));
-                M.Wear=FMath::Min(100.0,M.Wear+Elapsed/180.0);
+                if(!M.bInitialized) {
+                    double Old=0; if(S.Saved.IsValid()) S.Saved->TryGetNumberField(A->GetPathName(),Old);
+                    M.Wear=FMath::Clamp(Old,0.0,100.0); M.bInitialized=true;
+                }
+                bool Paused=false;
+                if(!ReadPaused(A,Paused) || !Paused) M.Wear=FMath::Min(100.0,M.Wear+Elapsed/180.0);
             }
             for(auto It=S.Machines.CreateIterator();It;++It) {
                 if(!It.Key().IsValid()) { It.RemoveCurrent(); continue; }
                 if(It.Value().End>0 && Now>=It.Value().End) Restore(It.Key().Get(),It.Value());
             }
             if(Now>=S.Next) { Event(S,Now); S.Next=Now+Interval; }
-            Export(S,Now);
+            Commands(S,Now);
+            Export(S,Now); SaveWear(S);
         }
         return true;
     }
@@ -163,12 +236,17 @@ public:
         bEffects=FParse::Param(FCommandLine::Get(),TEXT("FactoryCrisisExperimentalEffects"));
         Path=FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectSavedDir(),TEXT("FactoryCrisis/status.json")));
         IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path),true);
+        bControls=FParse::Param(FCommandLine::Get(),TEXT("FactoryCrisisWebControls"));
+        FParse::Value(FCommandLine::Get(),TEXT("FactoryCrisisProfile="),Profile);
+        bool Valid=!Profile.IsEmpty() && Profile.Len()<=48;
+        for(TCHAR Ch:Profile) if(!((Ch>=TEXT('a') && Ch<=TEXT('z')) || (Ch>=TEXT('A') && Ch<=TEXT('Z')) || (Ch>=TEXT('0') && Ch<=TEXT('9')) || Ch==TEXT('_') || Ch==TEXT('-'))) Valid=false;
+        if(Valid) WearPath=FPaths::Combine(FPaths::GetPath(Path),TEXT("wear-")+Profile+TEXT(".json")); else Profile.Reset();
         UE_LOG(LogFactoryCrisis,Log,TEXT("Snapshot: %s"),*Path);
         TickHandle=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this,&FFactoryCrisisModule::Tick),1.0f);
     }
     void ShutdownModule() override {
         FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
-        for(auto& World:Worlds) for(auto& Pair:World.Value.Machines) Restore(Pair.Key.Get(),Pair.Value);
+        for(auto& World:Worlds) { if(World.Key.IsValid()) SaveWear(World.Value); for(auto& Pair:World.Value.Machines) Restore(Pair.Key.Get(),Pair.Value); }
         Worlds.Empty();
     }
 };

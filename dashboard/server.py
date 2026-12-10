@@ -1,10 +1,13 @@
-"""Local read-only dashboard. No third-party dependencies."""
+"""Local authenticated dashboard. No third-party dependencies."""
 import argparse
 import base64
 import hmac
 import json
 import secrets
 import time
+import os
+import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -22,10 +25,55 @@ def snapshot(path, demo=False):
     except (OSError,ValueError):
         return {"mode":"offline","error":"En attente du jeu."}
 
+def queue_command(path, data, action, target):
+    if data.get("mode")!="live" or not data.get("controls") or not data.get("session"):
+        raise ValueError("Commandes désactivées ou jeu hors ligne")
+    if action not in ("event","repair","pause","resume"):
+        raise ValueError("Commande inconnue")
+    if action in ("pause","resume") and not data.get("experimental_effects"):
+        raise ValueError("Effets réels désactivés")
+    if action!="event" and target not in {m.get("key") for m in data["machines"]}:
+        raise ValueError("Machine inconnue")
+    dest=path.with_name("command.json")
+    if dest.exists():
+        try:
+            if time.time()-dest.stat().st_mtime<60:
+                raise ValueError("Une commande est déjà en attente")
+        except FileNotFoundError:
+            pass
+    ident=uuid.uuid4().hex
+    temp=path.with_name("command-"+ident+".tmp")
+    try:
+        temp.write_text(json.dumps({"id":ident,"session":data["session"],"action":action,"target":target,"expires":int(time.time())+30}),encoding="utf-8")
+        os.replace(temp,dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    return ident
+
 def handler(path,demo,password):
     expected="Basic "+base64.b64encode(("admin:"+password).encode()).decode()
     page=Path(__file__).with_name("index.html").read_bytes()
+    csrf=secrets.token_urlsafe(32)
+    lock=threading.Lock()
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if not hmac.compare_digest(self.headers.get("Authorization","").encode(),expected.encode()):
+                self.send_error(401); return
+            if not hmac.compare_digest(self.headers.get("X-FC-Token","").encode(),csrf.encode()):
+                self.send_error(403); return
+            if self.path!="/api/command" or self.headers.get("Content-Type")!="application/json":
+                self.send_error(400); return
+            try:
+                n=int(self.headers.get("Content-Length","0"))
+                if not 0<n<=4096: raise ValueError("Taille invalide")
+                body=json.loads(self.rfile.read(n))
+                if not isinstance(body,dict) or not isinstance(body.get("action"),str) or not isinstance(body.get("target",""),str): raise ValueError("Format invalide")
+                with lock:
+                    ident=queue_command(path,snapshot(path,demo),body["action"],body.get("target",""))
+                result={"id":ident,"message":"En attente du jeu"}; code=202
+            except (ValueError,OSError) as e:
+                result={"message":str(e)}; code=400
+            raw=json.dumps(result).encode(); self.send_response(code); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(raw))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(raw)
         def do_GET(self):
             auth=self.headers.get("Authorization","")
             if not hmac.compare_digest(auth.encode(),expected.encode()):
@@ -42,7 +90,8 @@ def handler(path,demo,password):
             if route in ("/", "/index.html", "/dashboard", "/dashboard/index.html"):
                 body,kind=page,"text/html; charset=utf-8"
             elif route=="/api/status":
-                body,kind=json.dumps(snapshot(path,demo),ensure_ascii=False).encode(),"application/json; charset=utf-8"
+                data=snapshot(path,demo); data["csrf"]=csrf
+                body,kind=json.dumps(data,ensure_ascii=False).encode(),"application/json; charset=utf-8"
             else:
                 self.send_error(404)
                 return
