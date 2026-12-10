@@ -52,6 +52,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
             echo "Push: free source checks only. Native build must be launched manually."
+            if [ -n "$ENGINE_TOKEN" ]; then
+              if GH_TOKEN="$ENGINE_TOKEN" gh release view 5.6.1-css-87 -R satisfactorymodding/UnrealEngine --json tagName >/dev/null 2>&1; then
+                echo "- CSS release access: verified" | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                echo "- CSS release access: not verified (token, access or release tag)" | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              echo "- CSS release access: token missing" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            for key in ENGINE_TOKEN WWISE_EMAIL WWISE_PASSWORD; do
+              if [ -n "${!key}" ]; then echo "$key: configured"; else echo "$key: missing"; fi
+            done
             exit 0
           fi
           if [ "$APPROVED" != "true" ]; then
