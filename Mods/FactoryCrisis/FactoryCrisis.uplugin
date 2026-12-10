@@ -1,0 +1,27 @@
+{
+  "FileVersion": 3,
+  "Version": 0,
+  "VersionName": "0.1.0",
+  "SemVersion": "0.1.0",
+  "FriendlyName": "Factory Crisis",
+  "Description": "Factory incidents and monitoring",
+  "Category": "Modding",
+  "CreatedBy": "popati1919-sudo",
+  "CanContainContent": false,
+  "IsExperimentalVersion": true,
+  "GameVersion": ">=365306",
+  "Modules": [
+    {
+      "Name": "FactoryCrisis",
+      "Type": "Runtime",
+      "LoadingPhase": "PostDefault"
+    }
+  ],
+  "Plugins": [
+    {
+      "Name": "SML",
+      "Enabled": true,
+      "SemVersion": ">=3.9.0"
+    }
+  ]
+}
