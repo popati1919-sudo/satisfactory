@@ -7,6 +7,7 @@ import secrets
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 def snapshot(path, demo=False):
     if demo:
@@ -33,9 +34,14 @@ def handler(path,demo,password):
                 self.send_header("Cache-Control","no-store")
                 self.end_headers()
                 return
-            if self.path=="/":
+            route=urlsplit(self.path).path.rstrip("/") or "/"
+            if route=="/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if route in ("/", "/index.html", "/dashboard", "/dashboard/index.html"):
                 body,kind=page,"text/html; charset=utf-8"
-            elif self.path=="/api/status":
+            elif route=="/api/status":
                 body,kind=json.dumps(snapshot(path,demo),ensure_ascii=False).encode(),"application/json; charset=utf-8"
             else:
                 self.send_error(404)
