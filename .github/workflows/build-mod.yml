@@ -1,0 +1,88 @@
+name: Build Factory Crisis (SML)
+on:
+  workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: 'Unreal CSS release tag (matching SML 3.12.1)'
+        required: true
+        default: '5.6.1-css-87'
+permissions:
+  contents: read
+concurrency:
+  group: factory-crisis-native-build
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check metadata and engine access prerequisites
+        env:
+          ENGINE_TOKEN: ${{ secrets.CSS_ENGINE_TOKEN }}
+          ENGINE_ROOT: ${{ vars.CSS_ENGINE_ROOT }}
+        run: |
+          python -m json.tool Mods/FactoryCrisis/FactoryCrisis.uplugin
+          python -m unittest discover -s dashboard -p 'test_*.py'
+          if [ -z "$ENGINE_TOKEN" ] && [ -z "$ENGINE_ROOT" ]; then
+            echo "::error::Configure CSS_ENGINE_TOKEN or CSS_ENGINE_ROOT before building."
+            exit 1
+          fi
+  build:
+    needs: preflight
+    runs-on: [self-hosted, linux, x64, factory-crisis]
+    timeout-minutes: 180
+    env:
+      ENGINE_TAG: ${{ inputs.engine_tag }}
+      CSS_ENGINE_ROOT: ${{ vars.CSS_ENGINE_ROOT }}
+      WWISE_EMAIL: ${{ secrets.WWISE_EMAIL }}
+      WWISE_PASSWORD: ${{ secrets.WWISE_PASSWORD }}
+      UE_WINE_MSVC: ${{ vars.UE_WINE_MSVC }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Starter Project
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d /tmp/fc.XXXXXX)"
+          echo "FC_WORK=$work" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch v3.12.1 https://github.com/satisfactorymodding/SatisfactoryModLoader.git "$work/SML"
+          cp -r Mods/FactoryCrisis "$work/SML/Mods/"
+      - name: Install Unreal CSS (private cache)
+        env:
+          GH_TOKEN: ${{ secrets.CSS_ENGINE_TOKEN }}
+        run: bash tools/setup-css.sh
+      - name: Integrate Wwise
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WWISE_EMAIL" ] || [ -z "$WWISE_PASSWORD" ]; then
+            echo "::error::Configure WWISE_EMAIL and WWISE_PASSWORD."
+            exit 1
+          fi
+          cd "$FC_WORK"
+          gh release download --repo mircearoata/wwise-cli -p wwise-cli_linux_amd64 -O wwise-cli
+          chmod +x wwise-cli
+          ./wwise-cli download --sdk-version 2025.1.6.9117 --filter Packages=SDK --filter DeploymentPlatforms=Windows_vc160 --filter DeploymentPlatforms=Windows_vc170 --filter DeploymentPlatforms=Linux --filter DeploymentPlatforms=
+          ./wwise-cli integrate-ue --integration-version 2025.1.6.4248 --project "$FC_WORK/SML/FactoryGame.uproject"
+      - name: Build native mod with official Alpakit
+        run: |
+          set -euo pipefail
+          test -d "$UE_WINE_MSVC" || { echo "::error::UE_WINE_MSVC must point to configured MSVC Wine toolchain"; exit 1; }
+          command -v wine
+          "$UE_DIR/Engine/Build/BatchFiles/Linux/Build.sh" FactoryEditor Linux Development -project="$FC_WORK/SML/FactoryGame.uproject"
+          ulimit -n 1048576 || true
+          "$UE_DIR/Engine/Build/BatchFiles/RunUAT.sh" -ScriptsForProject="$FC_WORK/SML/FactoryGame.uproject" PackagePlugin -Project="$FC_WORK/SML/FactoryGame.uproject" -dlcname=FactoryCrisis -merge -build -server -clientconfig=Shipping -serverconfig=Shipping -platform=Win64 -serverplatform=Win64+Linux -nocompileeditor -installed
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find "$FC_WORK/SML/Saved/ArchivedPlugins/FactoryCrisis" -maxdepth 1 -name '*.zip' -exec cp '{}' "$GITHUB_WORKSPACE/dist/" ';'
+          test -n "$(find "$GITHUB_WORKSPACE/dist" -name '*.zip' -print -quit)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FactoryCrisis-Alpakit
+          path: dist/*.zip
+          if-no-files-found: error
+      - name: Cleanup temporary project
+        if: always()
+        run: |
+          if [[ "${FC_WORK:-}" == /tmp/fc.* ]]; then rm -rf -- "$FC_WORK"; fi
